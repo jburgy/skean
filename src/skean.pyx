@@ -8,9 +8,8 @@ from cpython.mem cimport PyMem_Free
 from cpython.object cimport PyObject_CallObject, PyObject_GetAttrString, PyObject_SetAttrString
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_get, PyThread_tss_is_created, PyThread_tss_set
-from cpython.ref cimport Py_DECREF, Py_INCREF
+from cpython.ref cimport Py_INCREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
-from cpython.version cimport PY_MINOR_VERSION
 
 cdef Py_tss_t *g_extra_slot = NULL
 
@@ -106,13 +105,13 @@ cdef object _frame_caller(PyFrameObject *f_back):
     return None
 
 
-cdef tuple _frame_args(PyObject *code, PyObject **localsplus):
+cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
     cdef PyCodeObject *code_obj = <PyCodeObject *>code
     cdef Py_ssize_t argc = <Py_ssize_t>(code_obj.co_argcount + code_obj.co_kwonlyargcount)
     cdef tuple args = PyTuple_New(argc)
 
     for i in range(argc):
-        PyTuple_SET_ITEM(args, i, <object>localsplus[i])
+        PyTuple_SET_ITEM(args, i, <object>skean_frame_local(_frame, i))
     return args
 
 
@@ -124,7 +123,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
 
     cdef PyFrameObject *frame = PyThreadState_GetFrame(tstate)
     cdef object caller = _frame_caller(frame)
-    cdef tuple args = _frame_args(code_obj, (<PyObject **>_frame) + (9 if PY_MINOR_VERSION < 14 else 10))
+    cdef tuple args = _frame_args(code_obj, _frame)
     cdef Node node = PyObject_CallObject(wrapper, args)  # TODO: _PyObject_Call(tstate, ...)
 
     cdef PyObject *value
@@ -148,10 +147,6 @@ cdef class sheath:
     def __cinit__(self, func):
         self.func = func
         self.wrapper = _code_wrapper(PyFunction_GetCode(func), 1)
-
-    def __dealloc__(self):
-        Py_DECREF(self.func)
-        Py_DECREF(self.wrapper)
 
     def __call__(self, *args):
         return self.func(*args)

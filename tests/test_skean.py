@@ -1,8 +1,8 @@
-#!/usr/bin/env python
-
 """Tests for `skean` package."""
-import pytest
+import math
+from typing import cast
 
+import pytest
 from skean import sheath, tracing
 
 
@@ -46,3 +46,25 @@ def test_invalidate(cached_factorial):
         node = stack.pop()
         assert not node.valid
         stack.extend(node.callers)
+
+
+def test_cache_keys_include_second_argument():
+    @sheath
+    def choose(n: int, k: int) -> int:
+        return math.comb(n, k)
+
+    with tracing():
+        choose(6, 2)
+        choose(6, 3)
+
+    cached_choose = cast(sheath, choose)
+    choose_2 = cached_choose[(6, 2)]
+    choose_3 = cached_choose[(6, 3)]
+    assert choose_2 is not choose_3
+    assert choose_2.valid and choose_2.value == 15
+    assert choose_3.valid and choose_3.value == 20
+
+
+def test_sheath_rejects_builtins():
+    with pytest.raises(SystemError):
+        sheath(abs)
