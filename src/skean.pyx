@@ -4,14 +4,18 @@ from functools import _CacheInfo, _lru_cache_wrapper
 
 import cython
 from cpython.function cimport PyFunction_GetCode
-from cpython.mem cimport PyMem_Free
 from cpython.object cimport PyObject_CallObject, PyObject_GetAttrString, PyObject_SetAttrString
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_get, PyThread_tss_is_created, PyThread_tss_set
-from cpython.ref cimport Py_INCREF
+from cpython.ref cimport Py_INCREF, Py_XDECREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
 cdef Py_tss_t *g_extra_slot = NULL
+
+
+cdef void _release_extra(void *extra) noexcept:
+    # CPython also calls this with NULL for code objects without a wrapper
+    Py_XDECREF(<PyObject *>extra)
 
 
 cdef Py_ssize_t _ensure_extra_index() except -1:
@@ -23,7 +27,7 @@ cdef Py_ssize_t _ensure_extra_index() except -1:
             return -1
     cdef Py_ssize_t index = <Py_ssize_t>PyThread_tss_get(g_extra_slot)
     if index == 0:
-        index = PyUnstable_Eval_RequestCodeExtraIndex(PyMem_Free)
+        index = PyUnstable_Eval_RequestCodeExtraIndex(_release_extra)
         if index < 0:
             return index
         if PyThread_tss_set(g_extra_slot, <void *>((index << 1) | 0x01)):
@@ -129,9 +133,12 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
     cdef PyObject *value
     if node.valid:
         value = <PyObject *>node.value
+        Py_INCREF(node.value)  # callers own the result of a frame evaluation
     else:
         PyObject_SetAttrString(<object>frame, "f_trace", node)
         value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
+        if value is NULL:
+            return NULL
         node.valid = True
         node.value = <object>value
     if caller is not None:
