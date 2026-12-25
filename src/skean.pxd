@@ -12,8 +12,8 @@ cdef extern from "Python.h":
     ctypedef struct PyFrameObject
     ctypedef void freefunc(void *)
 
-    int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra)
-    int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra)
+    int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra) except -1
+    int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra) except -1
 
     PyFrameObject *PyThreadState_GetFrame(PyThreadState *tstate)
     PyFrameObject *PyFrame_GetBack(PyFrameObject *frame)
@@ -45,5 +45,33 @@ cdef extern from *:
         return Py_NewRef(SKEAN_STACKREF_AS_PYOBJECT_BORROW(interpreter_frame->localsplus[index]));
     }
     #undef SKEAN_STACKREF_AS_PYOBJECT_BORROW
+
+    /* Release a frame without evaluating it, as _PyEval_EvalFrameDefault would
+       on return. CPython's own helpers are not exported, so this reimplements
+       them for the common case and reports -1 (frame left untouched) when it
+       cannot, in which case the caller must evaluate the frame instead. */
+    static int skean_frame_discard(PyThreadState *tstate, void *frame) {
+    #if PY_MINOR_VERSION >= 14
+        return -1;  /* localsplus and f_funcobj are stack references */
+    #else
+        _PyInterpreterFrame *f = frame;
+        PyObject **base = (PyObject **)f;
+        /* Popping the first frame of a stack chunk must free the chunk. */
+        if (f->frame_obj != NULL || base == &tstate->datastack_chunk->data[0])
+            return -1;
+        for (int i = 0; i < f->stacktop; i++)
+            Py_XDECREF(f->localsplus[i]);
+        Py_XDECREF(f->f_locals);
+        Py_DECREF(f->f_funcobj);
+    #if PY_MINOR_VERSION >= 13
+        Py_DECREF(f->f_executable);
+    #else
+        Py_DECREF(f->f_code);
+    #endif
+        tstate->datastack_top = base;
+        return 0;
+    #endif
+    }
     """
     PyObject *skean_frame_local(void *frame, Py_ssize_t index)
+    int skean_frame_discard(PyThreadState *tstate, void *frame)

@@ -126,3 +126,17 @@ del cached
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_cache_hits_release_argument_references():
+    @sheath
+    def first(x: object) -> int:
+        return 1
+
+    arg = object()
+    with tracing():
+        first(arg)
+        before = sys.getrefcount(arg)
+        for _ in range(100):
+            first(arg)
+    assert sys.getrefcount(arg) == before
