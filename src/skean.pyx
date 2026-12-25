@@ -107,11 +107,6 @@ cdef class Node:
                 self.valid = True
 
 
-cdef Node _lookup(object wrapper, tuple args):
-    with _lock:
-        return PyObject_CallObject(wrapper, args)
-
-
 cdef object _code_wrapper(PyObject *code, bint create, object maxsize=128):
     """Create or retrieve LRU cache attached to code object
 
@@ -204,7 +199,8 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         if wrapper is None:
             return g_previous(tstate, _frame, throwflag)
 
-        node = _lookup(wrapper, _frame_args(func, _frame))
+        with _lock:
+            node = PyObject_CallObject(wrapper, _frame_args(func, _frame))
         active = _local.nodes
         if active:
             node._add_caller(active[-1])
@@ -247,7 +243,9 @@ cdef class sheath:
         return self.func(*args)
 
     def __getitem__(self, args):
-        return _lookup(self.wrapper, _key(args if isinstance(args, tuple) else (args,), self.func))
+        key = _key(args if isinstance(args, tuple) else (args,), self.func)
+        with _lock:
+            return PyObject_CallObject(self.wrapper, key)
 
 
 @cython.final
