@@ -123,25 +123,10 @@ cdef object _code_wrapper(PyObject *code, bint create):
         return wrapper
 
 
-@cython.final
-cdef class _Identity:
-    """Cache key for an unhashable captured value: equal only to itself"""
-    cdef object obj
-
-    def __cinit__(self, obj):
-        self.obj = obj
-
-    def __hash__(self):
-        return id(self.obj)
-
-    def __eq__(self, other):
-        return isinstance(other, _Identity) and (<_Identity>other).obj is self.obj
-
-
 cdef tuple _closure_values(object func):
     """Captured variable values, which distinguish closures sharing a code object
 
-    Unhashable values (and mutation of any value) are tracked by identity only.
+    Like arguments they must be hashable, otherwise the cache lookup raises.
     """
     closure = func.__closure__
     if closure is None:
@@ -149,13 +134,9 @@ cdef tuple _closure_values(object func):
     values = []
     for cell in closure:
         try:
-            value = cell.cell_contents
-            hash(value)
+            values.append(cell.cell_contents)
         except ValueError:  # the variable is not bound yet
-            value = _MISS
-        except TypeError:
-            value = _Identity(value)
-        values.append(value)
+            values.append(_MISS)
     return tuple(values)
 
 

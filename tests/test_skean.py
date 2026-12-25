@@ -258,8 +258,12 @@ def test_cache_is_shared_across_threads():
     assert cached[7].valid and cached[7].value == 49
 
 
+class _Calls(list):
+    __hash__ = object.__hash__  # closures must capture hashable values
+
+
 def test_threads_outside_tracing_bypass_the_cache():
-    calls = []
+    calls = _Calls()
 
     @sheath
     def record(x: int) -> int:
@@ -302,6 +306,17 @@ def test_closures_with_different_captures_do_not_share_results():
         assert first(1) == 11
     assert cast(sheath, first)[1].value == 11
     assert cast(sheath, second)[1].value == 21
+
+
+def test_unhashable_captures_are_rejected():
+    captured: list[int] = []
+
+    @sheath
+    def total(x: int) -> int:
+        return x + len(captured)
+
+    with tracing(), pytest.raises(TypeError, match="unhashable"):
+        total(1)
 
 
 def test_nested_tracing_blocks():
