@@ -6,6 +6,7 @@ cdef extern from "Python.h":
         int co_argcount         # arguments, except *args
         int co_posonlyargcount  # #positional only arguments
         int co_kwonlyargcount   # #keyword only arguments
+        int co_flags
         # ...
     # see https://cython.readthedocs.io/en/latest/src/tutorial/clibraries.html#id4
     cdef struct _PyInterpreterFrame

@@ -476,3 +476,47 @@ def test_subinterpreters_are_rejected():
             interp.exec("import skean")
     finally:
         interp.close()
+
+
+_calls: list = []
+
+
+def test_variadic_arguments_are_part_of_the_cache_key():
+    calls = _calls
+    calls.clear()
+
+    @sheath
+    def total(first, *rest):
+        _calls.append(rest)
+        return first + sum(rest)
+
+    with tracing():
+        assert total(1, 2) == 3
+        assert total(1, 3) == 4
+        assert total(1, 3) == 4
+    assert calls == [(2,), (3,)]
+
+
+def test_keyword_arguments_are_forwarded_and_cached():
+    calls = _calls
+    calls.clear()
+
+    @sheath
+    def scale(x, *, factor=1):
+        _calls.append((x, factor))
+        return x * factor
+
+    assert scale(2, factor=3) == 6
+    with tracing():
+        assert scale(2, factor=3) == 6
+        assert scale(2, factor=4) == 8
+        assert scale(2, factor=3) == 6
+    assert calls[1:] == [(2, 3), (2, 4)]
+
+
+def test_var_keyword_functions_are_rejected():
+    def f(**kwargs):
+        return kwargs
+
+    with pytest.raises(TypeError, match="kwargs"):
+        sheath(f)

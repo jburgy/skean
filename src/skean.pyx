@@ -167,9 +167,15 @@ cdef tuple _key(tuple args, object func):
     return key
 
 
+cdef int CO_VARARGS = 0x04
+cdef int CO_VARKEYWORDS = 0x08
+
+
 cdef tuple _frame_args(object func, _PyInterpreterFrame *_frame):
     cdef PyCodeObject *code = <PyCodeObject *>PyFunction_GetCode(func)
     cdef Py_ssize_t argc = <Py_ssize_t>(code.co_argcount + code.co_kwonlyargcount)
+    if code.co_flags & CO_VARARGS:
+        argc += 1  # the slot after the named arguments holds the *args tuple
     cdef tuple args = PyTuple_New(argc)
 
     for i in range(argc):
@@ -233,14 +239,16 @@ cdef class sheath:
         # nested calls must complete in order, which suspended frames do not
         if isgeneratorfunction(func) or iscoroutinefunction(func) or isasyncgenfunction(func):
             raise TypeError(f"cannot sheath {func!r}: generators and coroutines are not supported")
+        if getattr(getattr(func, "__code__", None), "co_flags", 0) & CO_VARKEYWORDS:
+            raise TypeError(f"cannot sheath {func!r}: **kwargs are not supported")
         self.func = func
         self.wrapper = _code_wrapper(PyFunction_GetCode(func), 1, maxsize)
         # the cache belongs to the code object, which several sheaths may share
         if self.wrapper.cache_info().maxsize != maxsize:
             raise ValueError(f"{func!r} is already sheathed with a different maxsize")
 
-    def __call__(self, *args):
-        return self.func(*args)
+    def __call__(self, *args, **kwargs):
+        return self.func(*args, **kwargs)
 
     def __getitem__(self, args):
         key = _key(args if isinstance(args, tuple) else (args,), self.func)
