@@ -4,6 +4,7 @@ import math
 import os
 import subprocess
 import sys
+import sysconfig
 import threading
 from typing import cast
 
@@ -255,3 +256,102 @@ def test_cache_is_shared_across_threads():
         worker.join()
 
     assert cached[7].valid and cached[7].value == 49
+
+
+def test_threads_outside_tracing_bypass_the_cache():
+    calls = []
+
+    @sheath
+    def record(x: int) -> int:
+        calls.append(x)
+        return x
+
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with tracing():
+            entered.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    entered.wait()
+    try:
+        record(1)
+        record(1)
+    finally:
+        release.set()
+        holder.join()
+
+    assert calls == [1, 1]
+    assert not cast(sheath, record)[1].valid
+
+
+def test_nested_tracing_blocks():
+    @sheath
+    def double(x: int) -> int:
+        return 2 * x
+
+    cached = cast(sheath, double)
+    with tracing():
+        with tracing():
+            double(1)
+        double(2)  # the inner exit must not uninstall the outer block's hook
+    assert cached[1].valid and cached[2].valid
+    double(3)  # outside any block: bypasses the cache
+    assert not cached[3].valid
+
+
+def test_concurrent_evaluation_and_invalidation():
+    @sheath
+    def fib(n: int) -> int:
+        return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+    cached = cast(sheath, fib)
+    barrier = threading.Barrier(5)
+    errors = []
+
+    def compute():
+        barrier.wait()
+        try:
+            with tracing():
+                for n in range(25, 5, -1):
+                    assert fib(n) == _fib(n)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    def invalidate():
+        barrier.wait()
+        for _ in range(200):
+            for n in (3, 8, 13):
+                cached[n].invalidate()
+
+    threads = [threading.Thread(target=compute) for _ in range(4)]
+    threads.append(threading.Thread(target=invalidate))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    # one canonical node per key, whatever the interleaving
+    assert all(cached[n] is cached[n] for n in range(26))
+
+
+def _fib(n: int) -> int:
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+
+@pytest.mark.skipif(
+    not sysconfig.get_config_var("Py_GIL_DISABLED"),
+    reason="requires a free-threaded build of Python",
+)
+def test_import_keeps_gil_disabled():
+    result = subprocess.run(
+        [sys.executable, "-W", "error", "-c", "import sys, skean; assert not sys._is_gil_enabled()"],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
