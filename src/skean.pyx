@@ -26,10 +26,9 @@ class _ThreadState(local):
 
 
 _local = _ThreadState()
-# Serializes the first lookup of a node (functools' lru_cache may hand two
-# threads racing on the same key different nodes), wrapper creation and the
-# tracing hook count.  Reentrant because hashing arguments can call sheathed
-# functions.
+# Serializes cache lookups (functools' lru_cache may hand two threads racing on
+# the same key different nodes), wrapper creation and the tracing hook count.
+# Reentrant because hashing arguments can call sheathed functions.
 _lock = RLock()
 cdef Py_ssize_t g_tracing = 0  # tracing blocks entered by all threads
 # the evaluator which was installed before ours (another tool's hook, or the default)
@@ -57,24 +56,21 @@ cdef class Node:
     cdef set _callers  # weak references, because callers may be evicted from their cache
     cdef Py_ssize_t prune_at  # size of _callers which triggers dropping dead references
     cdef Py_ssize_t version  # bumped by invalidate() so stale evaluations are dropped
-    cdef bint canonical  # set once _lookup has confirmed that the cache holds this node
 
     def __cinit__(self, *args):  # args: the cache calls Node(*call_args) on a miss
         self.value = None
         self.valid = False
-        self._callers = None  # most nodes are leaves of the call graph
+        self._callers = set()
         self.prune_at = 64
         self.version = 0
-        self.canonical = False
 
     cdef list _live_callers(self):
         cdef list callers = []
         with cython.critical_section(self):
-            if self._callers is not None:
-                for caller_ref in self._callers:
-                    caller = caller_ref()
-                    if caller is not None:
-                        callers.append(caller)
+            for caller_ref in self._callers:
+                caller = caller_ref()
+                if caller is not None:
+                    callers.append(caller)
         return callers
 
     @property
@@ -83,12 +79,9 @@ cdef class Node:
 
     cdef void _add_caller(self, Node caller):
         caller_ref = ref(caller)
-        callers = self._callers
-        if callers is not None and caller_ref in callers:  # the common case: no lock
+        if caller_ref in self._callers:  # the common case: no lock
             return
         with cython.critical_section(self):
-            if self._callers is None:
-                self._callers = set()
             self._callers.add(caller_ref)
             if len(self._callers) > self.prune_at:
                 self._callers = {r for r in self._callers if r() is not None}
@@ -115,16 +108,8 @@ cdef class Node:
 
 
 cdef Node _lookup(object wrapper, tuple args):
-    cdef Node node = PyObject_CallObject(wrapper, args)
-    if node.canonical:
-        return node
-    # Threads racing on a missing key each get the node they created, and the
-    # cache keeps only one of them.  Asking again under the lock returns the
-    # one it kept, so a hit never needs the lock.
     with _lock:
-        node = PyObject_CallObject(wrapper, args)
-        node.canonical = True
-    return node
+        return PyObject_CallObject(wrapper, args)
 
 
 cdef object _code_wrapper(PyObject *code, bint create, object maxsize=128):
