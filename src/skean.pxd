@@ -54,6 +54,11 @@ cdef extern from *:
         return Py_NewRef(SKEAN_BORROW(f->localsplus[index]));
     }
 
+    static PyObject *skean_frame_function(void *frame) {
+        _PyInterpreterFrame *f = frame;
+        return SKEAN_BORROW(f->f_funcobj);
+    }
+
     /* Release a frame without evaluating it, as _PyEval_EvalFrameDefault would
        on return. CPython's own helpers are not exported, so this reimplements
        them for the common case and returns -1 (frame left untouched) when it
@@ -74,4 +79,5 @@ cdef extern from *:
     }
     """
     PyObject *skean_frame_local(void *frame, Py_ssize_t index)
+    PyObject *skean_frame_function(void *frame)
     int skean_frame_discard(PyThreadState *tstate, void *frame)

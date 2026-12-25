@@ -287,6 +287,23 @@ def test_threads_outside_tracing_bypass_the_cache():
     assert not cast(sheath, record)[1].valid
 
 
+def test_closures_with_different_captures_do_not_share_results():
+    def make(offset: int):
+        @sheath
+        def add(x: int) -> int:
+            return x + offset
+
+        return add
+
+    first, second = make(10), make(20)
+    with tracing():
+        assert first(1) == 11
+        assert second(1) == 21
+        assert first(1) == 11
+    assert cast(sheath, first)[1].value == 11
+    assert cast(sheath, second)[1].value == 21
+
+
 def test_nested_tracing_blocks():
     @sheath
     def double(x: int) -> int:

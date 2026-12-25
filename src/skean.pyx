@@ -123,6 +123,42 @@ cdef object _code_wrapper(PyObject *code, bint create):
         return wrapper
 
 
+@cython.final
+cdef class _Identity:
+    """Cache key for an unhashable captured value: equal only to itself"""
+    cdef object obj
+
+    def __cinit__(self, obj):
+        self.obj = obj
+
+    def __hash__(self):
+        return id(self.obj)
+
+    def __eq__(self, other):
+        return isinstance(other, _Identity) and (<_Identity>other).obj is self.obj
+
+
+cdef tuple _closure_values(object func):
+    """Captured variable values, which distinguish closures sharing a code object
+
+    Unhashable values (and mutation of any value) are tracked by identity only.
+    """
+    closure = func.__closure__
+    if closure is None:
+        return ()
+    values = []
+    for cell in closure:
+        try:
+            value = cell.cell_contents
+            hash(value)
+        except ValueError:  # the variable is not bound yet
+            value = _MISS
+        except TypeError:
+            value = _Identity(value)
+        values.append(value)
+    return tuple(values)
+
+
 cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
     cdef PyCodeObject *code_obj = <PyCodeObject *>code
     cdef Py_ssize_t argc = <Py_ssize_t>(code_obj.co_argcount + code_obj.co_kwonlyargcount)
@@ -130,7 +166,8 @@ cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
 
     for i in range(argc):
         PyTuple_SET_ITEM(args, i, <object>skean_frame_local(_frame, i))
-    return args
+    # the frame's own free variable slots are only filled once evaluation starts
+    return args + _closure_values(<object>skean_frame_function(_frame))
 
 
 cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame *_frame, int throwflag) noexcept:
@@ -189,7 +226,9 @@ cdef class sheath:
         return self.func(*args)
 
     def __getitem__(self, args):
-        return _lookup(self.wrapper, args if isinstance(args, tuple) else (args,))
+        if not isinstance(args, tuple):
+            args = (args,)
+        return _lookup(self.wrapper, args + _closure_values(self.func))
 
 
 @cython.final
