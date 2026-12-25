@@ -4,6 +4,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 from typing import cast
 
 import pytest
@@ -235,3 +236,22 @@ def test_no_reference_leaks(name):
         workload()
     gc.collect()
     assert sys.gettotalrefcount() - before < 100  # type: ignore[attr-defined]
+
+
+def test_cache_is_shared_across_threads():
+    @sheath
+    def square(x: int) -> int:
+        return x * x
+
+    cached = cast(sheath, square)
+
+    def run():
+        with tracing():
+            square(7)
+
+    for _ in range(2):  # a per-thread cache index would miss the first sheath's wrapper
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join()
+
+    assert cached[7].valid and cached[7].value == 49
