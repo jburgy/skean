@@ -212,13 +212,13 @@ def _workloads():
 
         return add
 
-    adder = make_adder(3)
+    adder = make_adder(1000)  # not an immortal small int, so leaked references show up
 
     def closure():
         with tracing():
             for i in range(50):
                 adder(i % 5)  # hits, with captured values in the key
-                make_adder(i % 3)(i % 5)  # new closures sharing one code object
+                make_adder(1000 + i % 3)(i % 5)  # new closures sharing one code object
         adder[1]
 
     return {"hit": hit, "miss": miss, "raising": raising, "closure": closure}
