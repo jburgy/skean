@@ -1,4 +1,5 @@
 """Tests for `skean` package."""
+import gc
 import math
 import os
 import subprocess
@@ -166,3 +167,66 @@ def test_callers_are_the_calling_node():
     assert mid_0.callers == {top_node}
     assert mid_10.callers == {top_node}
     assert not top_node.callers
+
+
+def _workloads():
+    @sheath
+    def echo(x: object) -> object:
+        return x
+
+    @sheath
+    def outer(x: int) -> int:
+        return cast(int, echo(x))
+
+    @sheath
+    def boom(x: int) -> int:
+        raise ValueError(x)
+
+    def hit():
+        with tracing():
+            for i in range(50):
+                outer(i % 5)  # all but the first 5 calls are cache hits
+
+    def miss():
+        with tracing():
+            for i in range(50):
+                outer(i + 1000)  # LRU size is 128: constantly evicting
+
+    def raising():
+        with tracing():
+            for i in range(50):
+                with pytest.raises(ValueError):
+                    boom(i % 5)
+
+    return {"hit": hit, "miss": miss, "raising": raising}
+
+
+@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+def test_no_memory_block_leaks(name):
+    """Leaked frames, code, nodes... show up as a steady growth of blocks."""
+    workload = _workloads()[name]
+    for _ in range(3):  # warm up caches and freelists
+        workload()
+    gc.collect()
+    before = sys.getallocatedblocks()
+    for _ in range(20):
+        workload()
+    gc.collect()
+    # at least 1000 calls ran: a per-call leak would add >= 1000 blocks
+    assert sys.getallocatedblocks() - before < 100
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "gettotalrefcount"), reason="requires a debug build of Python"
+)
+@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+def test_no_reference_leaks(name):
+    workload = _workloads()[name]
+    for _ in range(3):
+        workload()
+    gc.collect()
+    before = sys.gettotalrefcount()  # type: ignore[attr-defined]
+    for _ in range(20):
+        workload()
+    gc.collect()
+    assert sys.gettotalrefcount() - before < 100  # type: ignore[attr-defined]
