@@ -17,8 +17,8 @@ cdef extern from "Python.h":
     PyInterpreterState *PyInterpreterState_Get()
 
     ctypedef PyObject *(*_PyFrameEvalFunction)(PyThreadState *tstate, _PyInterpreterFrame *frame, int exc)
+    _PyFrameEvalFunction _PyInterpreterState_GetEvalFrameFunc(PyInterpreterState *interp)
     void _PyInterpreterState_SetEvalFrameFunc(PyInterpreterState *interp, _PyFrameEvalFunction eval_frame)
-    PyObject *PyUnstable_InterpreterFrame_GetCode(_PyInterpreterFrame *frame)
 
     PyObject *_PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int exc)
     Py_ssize_t PyUnstable_Eval_RequestCodeExtraIndex(freefunc)
@@ -51,7 +51,23 @@ cdef extern from *:
 
     static PyObject *skean_frame_local(void *frame, Py_ssize_t index) {
         _PyInterpreterFrame *f = frame;
-        return Py_NewRef(SKEAN_BORROW(f->localsplus[index]));
+        return SKEAN_BORROW(f->localsplus[index]);
+    }
+
+    #if defined(_MSC_VER)
+    #define SKEAN_THREAD_LOCAL __declspec(thread)
+    #else
+    #define SKEAN_THREAD_LOCAL _Thread_local
+    #endif
+    /* tracing blocks entered by the current thread: a C variable is much
+       cheaper to read than a Python thread-local on every frame evaluation */
+    static SKEAN_THREAD_LOCAL Py_ssize_t skean_tracing_depth = 0;
+    static Py_ssize_t skean_depth(void) { return skean_tracing_depth; }
+    static void skean_depth_add(Py_ssize_t delta) { skean_tracing_depth += delta; }
+
+    static PyObject *skean_frame_function(void *frame) {
+        _PyInterpreterFrame *f = frame;
+        return SKEAN_BORROW(f->f_funcobj);
     }
 
     /* Release a frame without evaluating it, as _PyEval_EvalFrameDefault would
@@ -74,4 +90,7 @@ cdef extern from *:
     }
     """
     PyObject *skean_frame_local(void *frame, Py_ssize_t index)
+    PyObject *skean_frame_function(void *frame)
+    Py_ssize_t skean_depth()
+    void skean_depth_add(Py_ssize_t delta)
     int skean_frame_discard(PyThreadState *tstate, void *frame)

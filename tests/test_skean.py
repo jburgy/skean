@@ -205,10 +205,26 @@ def _workloads():
                 with pytest.raises(ValueError):
                     boom(i % 5)
 
-    return {"hit": hit, "miss": miss, "raising": raising}
+    def make_adder(offset: int):
+        @sheath
+        def add(x: int) -> int:
+            return x + offset
+
+        return add
+
+    adder = make_adder(1000)  # not an immortal small int, so leaked references show up
+
+    def closure():
+        with tracing():
+            for i in range(50):
+                adder(i % 5)  # hits, with captured values in the key
+                make_adder(1000 + i % 3)(i % 5)  # new closures sharing one code object
+        adder[1]
+
+    return {"hit": hit, "miss": miss, "raising": raising, "closure": closure}
 
 
-@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+@pytest.mark.parametrize("name", ["hit", "miss", "raising", "closure"])
 def test_no_memory_block_leaks(name):
     """Leaked frames, code, nodes... show up as a steady growth of blocks."""
     workload = _workloads()[name]
@@ -226,7 +242,7 @@ def test_no_memory_block_leaks(name):
 @pytest.mark.skipif(
     not hasattr(sys, "gettotalrefcount"), reason="requires a debug build of Python"
 )
-@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+@pytest.mark.parametrize("name", ["hit", "miss", "raising", "closure"])
 def test_no_reference_leaks(name):
     workload = _workloads()[name]
     for _ in range(3):
@@ -258,8 +274,12 @@ def test_cache_is_shared_across_threads():
     assert cached[7].valid and cached[7].value == 49
 
 
+class _Calls(list):
+    __hash__ = object.__hash__  # closures must capture hashable values
+
+
 def test_threads_outside_tracing_bypass_the_cache():
-    calls = []
+    calls = _Calls()
 
     @sheath
     def record(x: int) -> int:
@@ -285,6 +305,34 @@ def test_threads_outside_tracing_bypass_the_cache():
 
     assert calls == [1, 1]
     assert not cast(sheath, record)[1].valid
+
+
+def test_closures_with_different_captures_do_not_share_results():
+    def make(offset: int):
+        @sheath
+        def add(x: int) -> int:
+            return x + offset
+
+        return add
+
+    first, second = make(10), make(20)
+    with tracing():
+        assert first(1) == 11
+        assert second(1) == 21
+        assert first(1) == 11
+    assert cast(sheath, first)[1].value == 11
+    assert cast(sheath, second)[1].value == 21
+
+
+def test_unhashable_captures_are_rejected():
+    captured: list[int] = []
+
+    @sheath
+    def total(x: int) -> int:
+        return x + len(captured)
+
+    with tracing(), pytest.raises(TypeError, match="unhashable"):
+        total(1)
 
 
 def test_nested_tracing_blocks():
@@ -355,3 +403,76 @@ def test_import_keeps_gil_disabled():
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_generators_and_coroutines_are_rejected():
+    def gen():
+        yield 1
+
+    async def coro():
+        return 1
+
+    async def agen():
+        yield 1
+
+    for func in (gen, coro, agen):
+        with pytest.raises(TypeError, match="not supported"):
+            sheath(func)
+
+
+def test_tracing_chains_to_an_existing_hook():
+    testinternalcapi = pytest.importorskip("_testinternalcapi")
+
+    @sheath
+    def triple(x: int) -> int:
+        return 3 * x
+
+    def untraced() -> int:
+        return 1
+
+    recorded: list[str] = []
+    testinternalcapi.set_eval_frame_record(recorded)
+    try:
+        with tracing():
+            assert triple(2) == 6
+        assert "triple" in recorded  # the existing hook still ran under tracing
+        del recorded[:]
+        untraced()
+        assert "untraced" in recorded  # and was restored afterwards
+    finally:
+        testinternalcapi.set_eval_frame_default()
+
+
+def test_evicted_callers_are_not_kept_alive():
+    @sheath
+    def leaf(x: int) -> int:
+        return x
+
+    def caller(i: int) -> int:
+        return leaf(0) + i
+
+    bounded = sheath(caller, maxsize=2)
+    with tracing():
+        for i in range(500):
+            bounded(i)
+    gc.collect()
+    assert len(cast(sheath, leaf)[0].callers) <= 2
+
+
+def test_maxsize_must_agree_for_a_shared_code_object():
+    def func(x: int) -> int:
+        return x
+
+    sheath(func, maxsize=4)
+    with pytest.raises(ValueError, match="maxsize"):
+        sheath(func, maxsize=8)
+
+
+def test_subinterpreters_are_rejected():
+    interpreters = pytest.importorskip("concurrent.interpreters")
+    interp = interpreters.create()
+    try:
+        with pytest.raises(interpreters.ExecutionFailed, match="subinterpreters"):
+            interp.exec("import skean")
+    finally:
+        interp.close()
