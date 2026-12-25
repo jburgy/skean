@@ -18,7 +18,6 @@ cdef extern from "Python.h":
 
     ctypedef PyObject *(*_PyFrameEvalFunction)(PyThreadState *tstate, _PyInterpreterFrame *frame, int exc)
     void _PyInterpreterState_SetEvalFrameFunc(PyInterpreterState *interp, _PyFrameEvalFunction eval_frame)
-    PyObject *PyUnstable_InterpreterFrame_GetCode(_PyInterpreterFrame *frame)
 
     PyObject *_PyEval_EvalFrameDefault(PyThreadState *tstate, _PyInterpreterFrame *frame, int exc)
     Py_ssize_t PyUnstable_Eval_RequestCodeExtraIndex(freefunc)
@@ -51,7 +50,7 @@ cdef extern from *:
 
     static PyObject *skean_frame_local(void *frame, Py_ssize_t index) {
         _PyInterpreterFrame *f = frame;
-        return Py_NewRef(SKEAN_BORROW(f->localsplus[index]));
+        return SKEAN_BORROW(f->localsplus[index]);
     }
 
     static PyObject *skean_frame_function(void *frame) {

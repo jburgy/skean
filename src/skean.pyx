@@ -12,7 +12,6 @@ from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.exc cimport PyErr_SetObject
 from cpython.ref cimport Py_INCREF, Py_XDECREF
-from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
 if sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14):
     # PyUnstable_Code_GetExtra/SetExtra are only thread-safe from 3.14
@@ -123,52 +122,43 @@ cdef object _code_wrapper(PyObject *code, bint create):
         return wrapper
 
 
-cdef tuple _closure_values(object func):
-    """Captured variable values, which distinguish closures sharing a code object
+cdef tuple _key(tuple args, object func):
+    """Arguments plus captured variable values, which distinguish closures sharing a code object
 
     Like arguments they must be hashable, otherwise the cache lookup raises.
     """
     closure = func.__closure__
     if closure is None:
-        return ()
-    values = []
-    for cell in closure:
-        try:
-            values.append(cell.cell_contents)
-        except ValueError:  # the variable is not bound yet
-            values.append(_MISS)
-    return tuple(values)
+        return args
+    # an empty cell (variable not bound yet) has no cell_contents
+    return args + tuple([getattr(cell, "cell_contents", _MISS) for cell in closure])
 
 
-cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
-    cdef PyCodeObject *code_obj = <PyCodeObject *>code
-    cdef Py_ssize_t argc = <Py_ssize_t>(code_obj.co_argcount + code_obj.co_kwonlyargcount)
-    cdef tuple args = PyTuple_New(argc)
-
-    for i in range(argc):
-        PyTuple_SET_ITEM(args, i, <object>skean_frame_local(_frame, i))
+cdef tuple _frame_args(object func, _PyInterpreterFrame *_frame):
+    cdef PyCodeObject *code = <PyCodeObject *>PyFunction_GetCode(func)
+    cdef Py_ssize_t argc = <Py_ssize_t>(code.co_argcount + code.co_kwonlyargcount)
     # the frame's own free variable slots are only filled once evaluation starts
-    return args + _closure_values(<object>skean_frame_function(_frame))
+    return _key(tuple([<object>skean_frame_local(_frame, i) for i in range(argc)]), func)
 
 
 cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame *_frame, int throwflag) noexcept:
     # _frame must be consumed exactly once, either by the default evaluator or
     # by skean_frame_discard, and the result is a new reference.  Everything
     # which can raise happens before that, so the handler can always discard.
-    cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)  # new reference
     cdef PyObject *value
     cdef list active
-    cdef object wrapper, cached, version
-    cdef tuple args
+    cdef object func, wrapper, cached, version
     cdef Node node
     try:
         # the hook is interpreter-wide, so only threads inside a tracing block use the cache
-        wrapper = _code_wrapper(code_obj, 0) if _local.depth else None
+        wrapper = None
+        if _local.depth:
+            func = <object>skean_frame_function(_frame)
+            wrapper = _code_wrapper(PyFunction_GetCode(func), 0)
         if wrapper is None:
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
 
-        args = _frame_args(code_obj, _frame)
-        node = _lookup(wrapper, args)
+        node = _lookup(wrapper, _frame_args(func, _frame))
         active = _local.nodes
         if active:
             node.callers.add(active[-1])
@@ -190,8 +180,6 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         skean_frame_discard(tstate, _frame)
         PyErr_SetObject(type(e), e)
         return NULL
-    finally:
-        Py_XDECREF(code_obj)
 
 
 @cython.final
@@ -207,9 +195,7 @@ cdef class sheath:
         return self.func(*args)
 
     def __getitem__(self, args):
-        if not isinstance(args, tuple):
-            args = (args,)
-        return _lookup(self.wrapper, args + _closure_values(self.func))
+        return _lookup(self.wrapper, _key(args if isinstance(args, tuple) else (args,), self.func))
 
 
 @cython.final
