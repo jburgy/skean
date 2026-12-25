@@ -27,24 +27,36 @@ cdef extern from *:
     """
     #define Py_BUILD_CORE
     #if PY_MINOR_VERSION >= 14
-    /* Python 3.14 stores localsplus entries as tagged stack references. */
+    /* Python 3.14 stores frame references as tagged stack references. */
     #include "internal/pycore_interpframe_structs.h"
     #include "internal/pycore_stackref.h"
-    #define SKEAN_STACKREF_AS_PYOBJECT_BORROW(ref) PyStackRef_AsPyObjectBorrow(ref)
+    #define SKEAN_BORROW(ref) PyStackRef_AsPyObjectBorrow(ref)
+    #define SKEAN_XCLOSE(ref) PyStackRef_XCLOSE(ref)
+    #define SKEAN_CLEAR(ref) PyStackRef_CLEAR(ref)
+    #define SKEAN_CODE f_executable
+    #define SKEAN_NLOCALS(f) ((f)->stackpointer - (f)->localsplus)
     #else
     #include "internal/pycore_frame.h"
-    #define SKEAN_STACKREF_AS_PYOBJECT_BORROW(ref) (ref)
+    #define SKEAN_BORROW(ref) (ref)
+    #define SKEAN_XCLOSE(ref) Py_XDECREF(ref)
+    #define SKEAN_CLEAR(ref) Py_CLEAR(ref)
+    #define SKEAN_NLOCALS(f) ((f)->stacktop)
+    #if PY_MINOR_VERSION >= 13
+    #define SKEAN_CODE f_executable
+    #else
+    #define SKEAN_CODE f_code
+    #endif
     #endif
     #undef Py_BUILD_CORE
+
     static PyObject *skean_frame_local(void *frame, Py_ssize_t index) {
-        _PyInterpreterFrame *interpreter_frame = frame;
-        return Py_NewRef(SKEAN_STACKREF_AS_PYOBJECT_BORROW(interpreter_frame->localsplus[index]));
+        _PyInterpreterFrame *f = frame;
+        return Py_NewRef(SKEAN_BORROW(f->localsplus[index]));
     }
-    #undef SKEAN_STACKREF_AS_PYOBJECT_BORROW
 
     /* Release a frame without evaluating it, as _PyEval_EvalFrameDefault would
        on return. CPython's own helpers are not exported, so this reimplements
-       them for the common case and reports -1 (frame left untouched) when it
+       them for the common case and returns -1 (frame left untouched) when it
        cannot, in which case the caller must evaluate the frame instead. */
     static int skean_frame_discard(PyThreadState *tstate, void *frame) {
         _PyInterpreterFrame *f = frame;
@@ -52,25 +64,11 @@ cdef extern from *:
         /* Popping the first frame of a stack chunk must free the chunk. */
         if (f->frame_obj != NULL || base == &tstate->datastack_chunk->data[0])
             return -1;
-    #if PY_MINOR_VERSION >= 14
-        while (f->stackpointer > f->localsplus) {
-            f->stackpointer--;
-            PyStackRef_XCLOSE(*f->stackpointer);
-        }
+        for (Py_ssize_t i = 0; i < SKEAN_NLOCALS(f); i++)
+            SKEAN_XCLOSE(f->localsplus[i]);
         Py_CLEAR(f->f_locals);
-        PyStackRef_CLEAR(f->f_funcobj);
-        PyStackRef_CLEAR(f->f_executable);
-    #else
-        for (int i = 0; i < f->stacktop; i++)
-            Py_XDECREF(f->localsplus[i]);
-        Py_XDECREF(f->f_locals);
-        Py_DECREF(f->f_funcobj);
-    #if PY_MINOR_VERSION >= 13
-        Py_DECREF(f->f_executable);
-    #else
-        Py_DECREF(f->f_code);
-    #endif
-    #endif
+        SKEAN_CLEAR(f->f_funcobj);
+        SKEAN_CLEAR(f->SKEAN_CODE);
         tstate->datastack_top = base;
         return 0;
     }

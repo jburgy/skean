@@ -9,7 +9,7 @@ from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_get, PyThread_tss_is_created, PyThread_tss_set
 from cpython.exc cimport PyErr_SetObject
-from cpython.ref cimport Py_INCREF, Py_XDECREF, Py_XINCREF
+from cpython.ref cimport Py_INCREF, Py_XDECREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
 cdef Py_tss_t *g_extra_slot = NULL
@@ -111,51 +111,40 @@ cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
 
 
 cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame *_frame, int throwflag) noexcept:
-    # Whatever happens, _frame must be consumed exactly once (by the default
-    # evaluator or skean_frame_discard) and a returned value is a new reference.
+    # _frame must be consumed exactly once, either by the default evaluator or
+    # by skean_frame_discard, and the result is a new reference.  Everything
+    # which can raise happens before that, so the handler can always discard.
     cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)  # new reference
+    cdef PyObject *value
     cdef list active
-    cdef PyObject *value = NULL
-    cdef bint consumed = False
-    cdef object wrapper, caller
+    cdef object wrapper
     cdef tuple args
     cdef Node node
     try:
         wrapper = _code_wrapper(code_obj, 0)
         if wrapper is None:
-            consumed = True
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
 
-        active = _active_nodes()
-        caller = active[-1] if active else None
         args = _frame_args(code_obj, _frame)
         node = PyObject_CallObject(wrapper, args)  # TODO: _PyObject_Call(tstate, ...)
+        active = _active_nodes()
+        if active:
+            node.callers.add(active[-1])
+        if node.valid and skean_frame_discard(tstate, _frame) == 0:
+            value = <PyObject *>node.value
+            Py_INCREF(node.value)  # callers own the result of a frame evaluation
+            return value
 
-        if node.valid:
-            if caller is not None:
-                node.callers.add(<Node?>caller)
-            if skean_frame_discard(tstate, _frame) == 0:  # skips the default evaluator
-                consumed = True
-                value = <PyObject *>node.value
-                Py_INCREF(node.value)  # callers own the result of a frame evaluation
-                return value
-            # the frame cannot be discarded safely: evaluate it as on a miss
-            node.valid = False
+        # a miss, or a hit whose frame cannot be discarded safely
         active.append(node)
-        consumed = True
         value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
         active.pop()
-        if value is NULL:
-            return NULL
-        node.valid = True
-        node.value = <object>value
-        if caller is not None:
-            node.callers.add(<Node?>caller)
+        if value is not NULL:
+            node.valid = True
+            node.value = <object>value
         return value
     except BaseException as e:
-        if not consumed:
-            skean_frame_discard(tstate, _frame)
-        Py_XDECREF(value)
+        skean_frame_discard(tstate, _frame)
         PyErr_SetObject(type(e), e)
         return NULL
     finally:
