@@ -159,11 +159,15 @@ def test_callers_are_the_calling_node():
     with tracing():
         top(0)
 
-    nodes = {fn: {a: fn[a] for a in (0, 1, 10)} for fn in (leaf, mid)}
+    cached_leaf, cached_mid = cast(sheath, leaf), cast(sheath, mid)
+    nodes = {
+        cached_leaf: {a: cached_leaf[a] for a in (0, 1, 10)},
+        cached_mid: {a: cached_mid[a] for a in (0, 1, 10)},
+    }
     top_node = cast(sheath, top)[0]
-    mid_0, mid_10 = nodes[mid][0], nodes[mid][10]
-    assert nodes[leaf][0].callers == {mid_0}
-    assert nodes[leaf][1].callers == {mid_0}
+    mid_0, mid_10 = nodes[cached_mid][0], nodes[cached_mid][10]
+    assert nodes[cached_leaf][0].callers == {mid_0}
+    assert nodes[cached_leaf][1].callers == {mid_0}
     assert mid_0.callers == {top_node}
     assert mid_10.callers == {top_node}
     assert not top_node.callers
