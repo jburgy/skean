@@ -9,14 +9,10 @@ cdef extern from "Python.h":
         # ...
     # see https://cython.readthedocs.io/en/latest/src/tutorial/clibraries.html#id4
     cdef struct _PyInterpreterFrame
-    ctypedef struct PyFrameObject
     ctypedef void freefunc(void *)
 
     int PyUnstable_Code_GetExtra(PyObject *code, Py_ssize_t index, void **extra) except -1
     int PyUnstable_Code_SetExtra(PyObject *code, Py_ssize_t index, void *extra) except -1
-
-    PyFrameObject *PyThreadState_GetFrame(PyThreadState *tstate)
-    PyFrameObject *PyFrame_GetBack(PyFrameObject *frame)
 
     PyInterpreterState *PyInterpreterState_Get()
 

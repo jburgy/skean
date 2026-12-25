@@ -1,10 +1,11 @@
 #cython: language_level=3
 
 from functools import _CacheInfo, _lru_cache_wrapper
+from threading import local
 
 import cython
 from cpython.function cimport PyFunction_GetCode
-from cpython.object cimport PyObject_CallObject, PyObject_GetAttrString, PyObject_SetAttrString
+from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_get, PyThread_tss_is_created, PyThread_tss_set
 from cpython.exc cimport PyErr_SetObject
@@ -12,6 +13,7 @@ from cpython.ref cimport Py_INCREF, Py_XDECREF, Py_XINCREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
 cdef Py_tss_t *g_extra_slot = NULL
+_local = local()
 
 
 cdef void _release_extra(void *extra) noexcept:
@@ -93,24 +95,13 @@ cdef object _code_wrapper(PyObject *code, bint create):
     return wrapper
 
 
-cdef object _frame_caller(PyFrameObject *frame):
-    """Find the nearest `f_trace` node starting at (and borrowing) `frame`"""
-    cdef PyFrameObject *cur = frame
-    cdef PyFrameObject *back
-    cdef object f_trace
-
-    Py_XINCREF(<PyObject *>cur)
+cdef list _active_nodes():
+    """Nodes of the sheathed calls being evaluated on this thread, innermost last"""
     try:
-        while cur:
-            f_trace = PyObject_GetAttrString(<object><PyObject *>cur, "f_trace")
-            if f_trace is not None:
-                return f_trace
-            back = PyFrame_GetBack(cur)  # new reference
-            Py_XDECREF(<PyObject *>cur)
-            cur = back
-    finally:
-        Py_XDECREF(<PyObject *>cur)
-    return None
+        return _local.nodes
+    except AttributeError:
+        _local.nodes = []
+        return _local.nodes
 
 
 cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
@@ -127,7 +118,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
     # Whatever happens, _frame must be consumed exactly once (by the default
     # evaluator or skean_frame_discard) and a returned value is a new reference.
     cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)  # new reference
-    cdef PyFrameObject *frame = NULL
+    cdef list active
     cdef PyObject *value = NULL
     cdef bint consumed = False
     cdef object wrapper, caller
@@ -139,8 +130,8 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
             consumed = True
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
 
-        frame = PyThreadState_GetFrame(tstate)  # new reference
-        caller = _frame_caller(frame)
+        active = _active_nodes()
+        caller = active[-1] if active else None
         args = _frame_args(code_obj, _frame)
         node = PyObject_CallObject(wrapper, args)  # TODO: _PyObject_Call(tstate, ...)
 
@@ -154,10 +145,10 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
                 return value
             # the frame cannot be discarded safely: evaluate it as on a miss
             node.valid = False
-        if frame is not NULL:
-            PyObject_SetAttrString(<object><PyObject *>frame, "f_trace", node)
+        active.append(node)
         consumed = True
         value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
+        active.pop()
         if value is NULL:
             return NULL
         node.valid = True
@@ -172,7 +163,6 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         PyErr_SetObject(type(e), e)
         return NULL
     finally:
-        Py_XDECREF(<PyObject *>frame)
         Py_XDECREF(code_obj)
 
 

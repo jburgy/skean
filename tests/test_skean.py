@@ -140,3 +140,29 @@ def test_cache_hits_release_argument_references():
         for _ in range(100):
             first(arg)
     assert sys.getrefcount(arg) == before
+
+
+def test_callers_are_the_calling_node():
+    @sheath
+    def leaf(x: int) -> int:
+        return x
+
+    @sheath
+    def mid(x: int) -> int:
+        return leaf(x) + leaf(x + 1)
+
+    @sheath
+    def top(x: int) -> int:
+        return mid(x) + mid(x + 10)
+
+    with tracing():
+        top(0)
+
+    nodes = {fn: {a: fn[a] for a in (0, 1, 10)} for fn in (leaf, mid)}
+    top_node = cast(sheath, top)[0]
+    mid_0, mid_10 = nodes[mid][0], nodes[mid][10]
+    assert nodes[leaf][0].callers == {mid_0}
+    assert nodes[leaf][1].callers == {mid_0}
+    assert mid_0.callers == {top_node}
+    assert mid_10.callers == {top_node}
+    assert not top_node.callers
