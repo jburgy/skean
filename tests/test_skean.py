@@ -1,4 +1,5 @@
 """Tests for `skean` package."""
+import gc
 import math
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 from typing import cast
 
 import pytest
+
 from skean import sheath, tracing
 
 
@@ -126,3 +128,110 @@ del cached
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_cache_hits_release_argument_references():
+    @sheath
+    def first(x: object) -> int:
+        return 1
+
+    arg = object()
+    with tracing():
+        first(arg)
+        before = sys.getrefcount(arg)
+        for _ in range(100):
+            first(arg)
+    assert sys.getrefcount(arg) == before
+
+
+def test_callers_are_the_calling_node():
+    @sheath
+    def leaf(x: int) -> int:
+        return x
+
+    @sheath
+    def mid(x: int) -> int:
+        return leaf(x) + leaf(x + 1)
+
+    @sheath
+    def top(x: int) -> int:
+        return mid(x) + mid(x + 10)
+
+    with tracing():
+        top(0)
+
+    cached_leaf, cached_mid = cast(sheath, leaf), cast(sheath, mid)
+    nodes = {
+        cached_leaf: {a: cached_leaf[a] for a in (0, 1, 10)},
+        cached_mid: {a: cached_mid[a] for a in (0, 1, 10)},
+    }
+    top_node = cast(sheath, top)[0]
+    mid_0, mid_10 = nodes[cached_mid][0], nodes[cached_mid][10]
+    assert nodes[cached_leaf][0].callers == {mid_0}
+    assert nodes[cached_leaf][1].callers == {mid_0}
+    assert mid_0.callers == {top_node}
+    assert mid_10.callers == {top_node}
+    assert not top_node.callers
+
+
+def _workloads():
+    @sheath
+    def echo(x: object) -> object:
+        return x
+
+    @sheath
+    def outer(x: int) -> int:
+        return cast(int, echo(x))
+
+    @sheath
+    def boom(x: int) -> int:
+        raise ValueError(x)
+
+    def hit():
+        with tracing():
+            for i in range(50):
+                outer(i % 5)  # all but the first 5 calls are cache hits
+
+    def miss():
+        with tracing():
+            for i in range(50):
+                outer(i + 1000)  # LRU size is 128: constantly evicting
+
+    def raising():
+        with tracing():
+            for i in range(50):
+                with pytest.raises(ValueError):
+                    boom(i % 5)
+
+    return {"hit": hit, "miss": miss, "raising": raising}
+
+
+@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+def test_no_memory_block_leaks(name):
+    """Leaked frames, code, nodes... show up as a steady growth of blocks."""
+    workload = _workloads()[name]
+    for _ in range(3):  # warm up caches and freelists
+        workload()
+    gc.collect()
+    before = sys.getallocatedblocks()
+    for _ in range(20):
+        workload()
+    gc.collect()
+    # at least 1000 calls ran: a per-call leak would add >= 1000 blocks
+    assert sys.getallocatedblocks() - before < 100
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "gettotalrefcount"), reason="requires a debug build of Python"
+)
+@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+def test_no_reference_leaks(name):
+    workload = _workloads()[name]
+    for _ in range(3):
+        workload()
+    gc.collect()
+    before = sys.gettotalrefcount()  # type: ignore[attr-defined]
+    for _ in range(20):
+        workload()
+    gc.collect()
+    assert sys.gettotalrefcount() - before < 100  # type: ignore[attr-defined]

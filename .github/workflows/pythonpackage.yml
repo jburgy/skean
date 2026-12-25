@@ -18,8 +18,25 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync
-      - run: uv run pyright
+      - run: uv run ty check
       - uses: astral-sh/ruff-action@v4.1.0
       - run: uv run pytest
         env:
           PYTHONMALLOC: debug  # crash reliably on memory errors in the extension
+
+  refleaks:
+    # sys.gettotalrefcount is only available on debug builds of CPython
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}+debug
+      - run: uv sync
+      - run: uv run pytest tests -k "leaks"
+        env:
+          PYTHONMALLOC: debug

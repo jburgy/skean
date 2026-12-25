@@ -1,16 +1,19 @@
 #cython: language_level=3
 
 from functools import _CacheInfo, _lru_cache_wrapper
+from threading import local
 
 import cython
 from cpython.function cimport PyFunction_GetCode
-from cpython.object cimport PyObject_CallObject, PyObject_GetAttrString, PyObject_SetAttrString
+from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_get, PyThread_tss_is_created, PyThread_tss_set
+from cpython.exc cimport PyErr_SetObject
 from cpython.ref cimport Py_INCREF, Py_XDECREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
 cdef Py_tss_t *g_extra_slot = NULL
+_local = local()
 
 
 cdef void _release_extra(void *extra) noexcept:
@@ -44,7 +47,7 @@ cdef class Node:
     cdef public bint valid
     cdef public set callers
 
-    def __cinit__(self):
+    def __cinit__(self, *args):  # args: the cache calls Node(*call_args) on a miss
         self.value = None
         self.valid = False
         self.callers = set()
@@ -53,12 +56,6 @@ cdef class Node:
         self.valid = False
         for caller in self.callers:
             caller.invalidate()
-
-
-def _trampoline(*args):
-    node = Node()
-    Py_INCREF(node)
-    return node
 
 
 cdef object _code_wrapper(PyObject *code, bint create):
@@ -81,32 +78,26 @@ cdef object _code_wrapper(PyObject *code, bint create):
     cdef Py_ssize_t index = _ensure_extra_index()
     cdef PyObject *extra
 
-    cdef bint error = PyUnstable_Code_GetExtra(code, index, <void **>&extra)
-    if not error and extra is not NULL:
-        extra_obj = <PyObject *>extra
-        return <object>extra_obj
+    PyUnstable_Code_GetExtra(code, index, <void **>&extra)
+    if extra is not NULL:
+        return <object>extra
 
     cdef object wrapper = None
     if create:
-        wrapper = _lru_cache_wrapper(_trampoline, 128, True, _CacheInfo)
-        if PyUnstable_Code_SetExtra(code, index, <PyObject *>wrapper):
-            return None
-        Py_INCREF(wrapper)
+        wrapper = _lru_cache_wrapper(Node, 128, True, _CacheInfo)
+        PyUnstable_Code_SetExtra(code, index, <PyObject *>wrapper)
+        Py_INCREF(wrapper)  # the extra slot owns a reference, released by _release_extra
 
     return wrapper
 
 
-cdef object _frame_caller(PyFrameObject *f_back):
-    cdef PyObject *frame_obj
-    cdef object f_trace
-
-    while f_back:
-        frame_obj = <PyObject *>f_back
-        f_trace = PyObject_GetAttrString(<object>frame_obj, "f_trace")
-        if f_trace:
-            return f_trace
-        f_back = PyFrame_GetBack(f_back)
-    return None
+cdef list _active_nodes():
+    """Nodes of the sheathed calls being evaluated on this thread, innermost last"""
+    try:
+        return _local.nodes
+    except AttributeError:
+        _local.nodes = []
+        return _local.nodes
 
 
 cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
@@ -120,30 +111,44 @@ cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
 
 
 cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame *_frame, int throwflag) noexcept:
-    cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)
-    cdef object wrapper = _code_wrapper(code_obj, 0)
-    if wrapper is None:
-        return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
-
-    cdef PyFrameObject *frame = PyThreadState_GetFrame(tstate)
-    cdef object caller = _frame_caller(frame)
-    cdef tuple args = _frame_args(code_obj, _frame)
-    cdef Node node = PyObject_CallObject(wrapper, args)  # TODO: _PyObject_Call(tstate, ...)
-
+    # _frame must be consumed exactly once, either by the default evaluator or
+    # by skean_frame_discard, and the result is a new reference.  Everything
+    # which can raise happens before that, so the handler can always discard.
+    cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)  # new reference
     cdef PyObject *value
-    if node.valid:
-        value = <PyObject *>node.value
-        Py_INCREF(node.value)  # callers own the result of a frame evaluation
-    else:
-        PyObject_SetAttrString(<object>frame, "f_trace", node)
+    cdef list active
+    cdef object wrapper
+    cdef tuple args
+    cdef Node node
+    try:
+        wrapper = _code_wrapper(code_obj, 0)
+        if wrapper is None:
+            return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
+
+        args = _frame_args(code_obj, _frame)
+        node = PyObject_CallObject(wrapper, args)  # TODO: _PyObject_Call(tstate, ...)
+        active = _active_nodes()
+        if active:
+            node.callers.add(active[-1])
+        if node.valid and skean_frame_discard(tstate, _frame) == 0:
+            value = <PyObject *>node.value
+            Py_INCREF(node.value)  # callers own the result of a frame evaluation
+            return value
+
+        # a miss, or a hit whose frame cannot be discarded safely
+        active.append(node)
         value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
-        if value is NULL:
-            return NULL
-        node.valid = True
-        node.value = <object>value
-    if caller is not None:
-        node.callers.add(<Node>caller)
-    return value
+        active.pop()
+        if value is not NULL:
+            node.valid = True
+            node.value = <object>value
+        return value
+    except BaseException as e:
+        skean_frame_discard(tstate, _frame)
+        PyErr_SetObject(type(e), e)
+        return NULL
+    finally:
+        Py_XDECREF(code_obj)
 
 
 @cython.final
