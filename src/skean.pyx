@@ -7,7 +7,7 @@ import sysconfig
 from threading import RLock, local
 
 import cython
-from cpython.function cimport PyFunction_GetCode
+from cpython.function cimport PyFunction_Check, PyFunction_GetCode
 from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.exc cimport PyErr_SetObject
@@ -159,6 +159,8 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         wrapper = None
         if _local.depth:
             func = <object>skean_frame_function(_frame)
+            if not PyFunction_Check(func):
+                raise TypeError(f"cannot cache a frame of {func!r}, which is not a function")
             wrapper = _code_wrapper(PyFunction_GetCode(func), 0)
         if wrapper is None:
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
