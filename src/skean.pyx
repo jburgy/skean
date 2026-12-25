@@ -12,6 +12,7 @@ from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
 from cpython.exc cimport PyErr_SetObject
 from cpython.ref cimport Py_INCREF, Py_XDECREF
+from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
 if sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14):
     # PyUnstable_Code_GetExtra/SetExtra are only thread-safe from 3.14
@@ -137,8 +138,12 @@ cdef tuple _key(tuple args, object func):
 cdef tuple _frame_args(object func, _PyInterpreterFrame *_frame):
     cdef PyCodeObject *code = <PyCodeObject *>PyFunction_GetCode(func)
     cdef Py_ssize_t argc = <Py_ssize_t>(code.co_argcount + code.co_kwonlyargcount)
+    cdef tuple args = PyTuple_New(argc)
+
+    for i in range(argc):
+        PyTuple_SET_ITEM(args, i, <object>skean_frame_local(_frame, i))
     # the frame's own free variable slots are only filled once evaluation starts
-    return _key(tuple([<object>skean_frame_local(_frame, i) for i in range(argc)]), func)
+    return _key(args, func)
 
 
 cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame *_frame, int throwflag) noexcept:
