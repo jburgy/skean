@@ -178,7 +178,9 @@ cdef tuple _frame_args(object func, _PyInterpreterFrame *_frame):
     cdef tuple args = PyTuple_New(argc)
 
     for i in range(argc):
-        PyTuple_SET_ITEM(args, i, <object>skean_frame_local(_frame, i))
+        item = <object>skean_frame_local(_frame, i)  # borrowed
+        Py_INCREF(item)  # PyTuple_SET_ITEM steals
+        PyTuple_SET_ITEM(args, i, item)
     # the frame's own free variable slots are only filled once evaluation starts
     return _key(args, func)
 

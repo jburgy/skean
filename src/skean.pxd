@@ -51,7 +51,7 @@ cdef extern from *:
 
     static PyObject *skean_frame_local(void *frame, Py_ssize_t index) {
         _PyInterpreterFrame *f = frame;
-        return Py_NewRef(SKEAN_BORROW(f->localsplus[index]));  /* for PyTuple_SET_ITEM, which steals */
+        return SKEAN_BORROW(f->localsplus[index]);
     }
 
     #if defined(_MSC_VER)
