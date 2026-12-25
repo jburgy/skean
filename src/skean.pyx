@@ -2,6 +2,7 @@
 #cython: freethreading_compatible=True
 
 from functools import _CacheInfo, _lru_cache_wrapper
+from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 import sys
 import sysconfig
 from threading import RLock, local
@@ -31,6 +32,8 @@ _local = _ThreadState()
 # Reentrant because hashing arguments can call sheathed functions.
 _lock = RLock()
 cdef Py_ssize_t g_tracing = 0  # tracing blocks entered by all threads
+# the evaluator which was installed before ours (another tool's hook, or the default)
+cdef _PyFrameEvalFunction g_previous = _PyEval_EvalFrameDefault
 cdef object _MISS = object()
 
 
@@ -174,7 +177,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
                 raise TypeError(f"cannot cache a frame of {func!r}, which is not a function")
             wrapper = _code_wrapper(PyFunction_GetCode(func), 0)
         if wrapper is None:
-            return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
+            return g_previous(tstate, _frame, throwflag)
 
         node = _lookup(wrapper, _frame_args(func, _frame))
         active = _local.nodes
@@ -188,7 +191,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
 
         # a miss, or a hit whose frame cannot be discarded safely
         active.append(node)
-        value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
+        value = g_previous(tstate, _frame, throwflag)
         del active[-1]  # not .pop(): the evaluation may have left an exception set
         if value is not NULL:
             node._store(<object>value, version)
@@ -206,6 +209,9 @@ cdef class sheath:
     cdef object wrapper
 
     def __cinit__(self, func):
+        # nested calls must complete in order, which suspended frames do not
+        if isgeneratorfunction(func) or iscoroutinefunction(func) or isasyncgenfunction(func):
+            raise TypeError(f"cannot sheath {func!r}: generators and coroutines are not supported")
         self.func = func
         self.wrapper = _code_wrapper(PyFunction_GetCode(func), 1)
 
@@ -222,7 +228,8 @@ cdef class tracing:
 
     The evaluation hook is interpreter-wide and stays installed until the
     outermost block (in any thread) exits, but only threads which entered a
-    block themselves evaluate through the cache.
+    block themselves evaluate through the cache.  It chains to any hook which
+    was installed before it.
     """
     cdef PyInterpreterState *interp
 
@@ -230,11 +237,13 @@ cdef class tracing:
         self.interp = PyInterpreterState_Get()
 
     def __enter__(self):
-        global g_tracing
+        global g_tracing, g_previous
         with _lock:
             _local.depth += 1
             g_tracing += 1
             if g_tracing == 1:
+                # NULL stands for the default evaluator on some versions
+                g_previous = _PyInterpreterState_GetEvalFrameFunc(self.interp) or _PyEval_EvalFrameDefault
                 _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameCache)
         return self
 
@@ -243,5 +252,6 @@ cdef class tracing:
         with _lock:
             _local.depth -= 1
             g_tracing -= 1
-            if g_tracing == 0:
-                _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameDefault)
+            # if another tool installed its hook on top of ours, leave it in place
+            if g_tracing == 0 and _PyInterpreterState_GetEvalFrameFunc(self.interp) == _PyEval_EvalFrameCache:
+                _PyInterpreterState_SetEvalFrameFunc(self.interp, g_previous)

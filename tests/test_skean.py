@@ -403,3 +403,41 @@ def test_import_keeps_gil_disabled():
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_generators_and_coroutines_are_rejected():
+    def gen():
+        yield 1
+
+    async def coro():
+        return 1
+
+    async def agen():
+        yield 1
+
+    for func in (gen, coro, agen):
+        with pytest.raises(TypeError, match="not supported"):
+            sheath(func)
+
+
+def test_tracing_chains_to_an_existing_hook():
+    testinternalcapi = pytest.importorskip("_testinternalcapi")
+
+    @sheath
+    def triple(x: int) -> int:
+        return 3 * x
+
+    def untraced() -> int:
+        return 1
+
+    recorded: list[str] = []
+    testinternalcapi.set_eval_frame_record(recorded)
+    try:
+        with tracing():
+            assert triple(2) == 6
+        assert "triple" in recorded  # the existing hook still ran under tracing
+        del recorded[:]
+        untraced()
+        assert "untraced" in recorded  # and was restored afterwards
+    finally:
+        testinternalcapi.set_eval_frame_default()
