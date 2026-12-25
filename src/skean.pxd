@@ -54,6 +54,17 @@ cdef extern from *:
         return Py_NewRef(SKEAN_BORROW(f->localsplus[index]));  /* for PyTuple_SET_ITEM, which steals */
     }
 
+    #if defined(_MSC_VER)
+    #define SKEAN_THREAD_LOCAL __declspec(thread)
+    #else
+    #define SKEAN_THREAD_LOCAL _Thread_local
+    #endif
+    /* tracing blocks entered by the current thread: a C variable is much
+       cheaper to read than a Python thread-local on every frame evaluation */
+    static SKEAN_THREAD_LOCAL Py_ssize_t skean_tracing_depth = 0;
+    static Py_ssize_t skean_depth(void) { return skean_tracing_depth; }
+    static void skean_depth_add(Py_ssize_t delta) { skean_tracing_depth += delta; }
+
     static PyObject *skean_frame_function(void *frame) {
         _PyInterpreterFrame *f = frame;
         return SKEAN_BORROW(f->f_funcobj);
@@ -80,4 +91,6 @@ cdef extern from *:
     """
     PyObject *skean_frame_local(void *frame, Py_ssize_t index)
     PyObject *skean_frame_function(void *frame)
+    Py_ssize_t skean_depth()
+    void skean_depth_add(Py_ssize_t delta)
     int skean_frame_discard(PyThreadState *tstate, void *frame)

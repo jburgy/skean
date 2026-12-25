@@ -441,3 +441,38 @@ def test_tracing_chains_to_an_existing_hook():
         assert "untraced" in recorded  # and was restored afterwards
     finally:
         testinternalcapi.set_eval_frame_default()
+
+
+def test_evicted_callers_are_not_kept_alive():
+    @sheath
+    def leaf(x: int) -> int:
+        return x
+
+    def caller(i: int) -> int:
+        return leaf(0) + i
+
+    bounded = sheath(caller, maxsize=2)
+    with tracing():
+        for i in range(500):
+            bounded(i)
+    gc.collect()
+    assert len(cast(sheath, leaf)[0].callers) <= 2
+
+
+def test_maxsize_must_agree_for_a_shared_code_object():
+    def func(x: int) -> int:
+        return x
+
+    sheath(func, maxsize=4)
+    with pytest.raises(ValueError, match="maxsize"):
+        sheath(func, maxsize=8)
+
+
+def test_subinterpreters_are_rejected():
+    interpreters = pytest.importorskip("concurrent.interpreters")
+    interp = interpreters.create()
+    try:
+        with pytest.raises(interpreters.ExecutionFailed, match="subinterpreters"):
+            interp.exec("import skean")
+    finally:
+        interp.close()

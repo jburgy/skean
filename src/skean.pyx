@@ -6,6 +6,7 @@ from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 import sys
 import sysconfig
 from threading import RLock, local
+from weakref import ref
 
 import cython
 from cpython.function cimport PyFunction_Check, PyFunction_GetCode
@@ -20,8 +21,6 @@ if sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14):
     raise ImportError("skean requires Python 3.14+ on free-threaded builds")
 
 class _ThreadState(local):
-    depth = 0  # tracing blocks entered by this thread
-
     def __init__(self):
         self.nodes = []  # sheathed calls being evaluated by this thread, innermost last
 
@@ -54,24 +53,52 @@ if g_extra_index < 0:
 cdef class Node:
     cdef public object value
     cdef public bint valid
-    cdef public set callers
+    cdef object __weakref__
+    cdef set _callers  # weak references, because callers may be evicted from their cache
+    cdef Py_ssize_t prune_at  # size of _callers which triggers dropping dead references
     cdef Py_ssize_t version  # bumped by invalidate() so stale evaluations are dropped
     cdef bint canonical  # set once _lookup has confirmed that the cache holds this node
 
     def __cinit__(self, *args):  # args: the cache calls Node(*call_args) on a miss
         self.value = None
         self.valid = False
-        self.callers = set()
+        self._callers = None  # most nodes are leaves of the call graph
+        self.prune_at = 64
         self.version = 0
         self.canonical = False
 
+    cdef list _live_callers(self):
+        cdef list callers = []
+        with cython.critical_section(self):
+            if self._callers is not None:
+                for caller_ref in self._callers:
+                    caller = caller_ref()
+                    if caller is not None:
+                        callers.append(caller)
+        return callers
+
+    @property
+    def callers(self):
+        return set(self._live_callers())
+
+    cdef void _add_caller(self, Node caller):
+        caller_ref = ref(caller)
+        callers = self._callers
+        if callers is not None and caller_ref in callers:  # the common case: no lock
+            return
+        with cython.critical_section(self):
+            if self._callers is None:
+                self._callers = set()
+            self._callers.add(caller_ref)
+            if len(self._callers) > self.prune_at:
+                self._callers = {r for r in self._callers if r() is not None}
+                self.prune_at = max(64, 2 * len(self._callers))
+
     cpdef void invalidate(self):
-        cdef list callers
         with cython.critical_section(self):
             self.valid = False
             self.version += 1
-            callers = list(self.callers)
-        for caller in callers:
+        for caller in self._live_callers():
             caller.invalidate()
 
     cdef tuple _cached(self):
@@ -100,7 +127,7 @@ cdef Node _lookup(object wrapper, tuple args):
     return node
 
 
-cdef object _code_wrapper(PyObject *code, bint create):
+cdef object _code_wrapper(PyObject *code, bint create, object maxsize=128):
     """Create or retrieve LRU cache attached to code object
 
     PEP 523 adds a new `extra` field to code objects.  `skean` leverages that
@@ -131,7 +158,7 @@ cdef object _code_wrapper(PyObject *code, bint create):
         PyUnstable_Code_GetExtra(code, g_extra_index, <void **>&extra)
         if extra is not NULL:
             return <object>extra
-        wrapper = _lru_cache_wrapper(Node, 128, True, _CacheInfo)
+        wrapper = _lru_cache_wrapper(Node, maxsize, True, _CacheInfo)
         PyUnstable_Code_SetExtra(code, g_extra_index, <PyObject *>wrapper)
         Py_INCREF(wrapper)  # the extra slot owns a reference, released by _release_extra
         return wrapper
@@ -182,7 +209,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
     try:
         # the hook is interpreter-wide, so only threads inside a tracing block use the cache
         wrapper = None
-        if _local.depth:
+        if skean_depth():
             func = <object>skean_frame_function(_frame)
             if not PyFunction_Check(func):
                 raise TypeError(f"cannot cache a frame of {func!r}, which is not a function")
@@ -193,7 +220,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         node = _lookup(wrapper, _frame_args(func, _frame))
         active = _local.nodes
         if active:
-            node.callers.add(active[-1])
+            node._add_caller(active[-1])
         cached, version = node._cached()
         if cached is not _MISS and skean_frame_discard(tstate, _frame) == 0:
             value = <PyObject *>cached
@@ -219,12 +246,15 @@ cdef class sheath:
     cdef object func
     cdef object wrapper
 
-    def __cinit__(self, func):
+    def __cinit__(self, func, maxsize=128):
         # nested calls must complete in order, which suspended frames do not
         if isgeneratorfunction(func) or iscoroutinefunction(func) or isasyncgenfunction(func):
             raise TypeError(f"cannot sheath {func!r}: generators and coroutines are not supported")
         self.func = func
-        self.wrapper = _code_wrapper(PyFunction_GetCode(func), 1)
+        self.wrapper = _code_wrapper(PyFunction_GetCode(func), 1, maxsize)
+        # the cache belongs to the code object, which several sheaths may share
+        if self.wrapper.cache_info().maxsize != maxsize:
+            raise ValueError(f"{func!r} is already sheathed with a different maxsize")
 
     def __call__(self, *args):
         return self.func(*args)
@@ -250,7 +280,7 @@ cdef class tracing:
     def __enter__(self):
         global g_tracing, g_previous
         with _lock:
-            _local.depth += 1
+            skean_depth_add(1)
             g_tracing += 1
             if g_tracing == 1:
                 # NULL stands for the default evaluator on some versions
@@ -261,7 +291,7 @@ cdef class tracing:
     def __exit__(self, type, value, traceback):
         global g_tracing
         with _lock:
-            _local.depth -= 1
+            skean_depth_add(-1)
             g_tracing -= 1
             # if another tool installed its hook on top of ours, leave it in place
             if g_tracing == 0 and _PyInterpreterState_GetEvalFrameFunc(self.interp) == _PyEval_EvalFrameCache:
