@@ -205,10 +205,26 @@ def _workloads():
                 with pytest.raises(ValueError):
                     boom(i % 5)
 
-    return {"hit": hit, "miss": miss, "raising": raising}
+    def make_adder(offset: int):
+        @sheath
+        def add(x: int) -> int:
+            return x + offset
+
+        return add
+
+    adder = make_adder(3)
+
+    def closure():
+        with tracing():
+            for i in range(50):
+                adder(i % 5)  # hits, with captured values in the key
+                make_adder(i % 3)(i % 5)  # new closures sharing one code object
+        adder[1]
+
+    return {"hit": hit, "miss": miss, "raising": raising, "closure": closure}
 
 
-@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+@pytest.mark.parametrize("name", ["hit", "miss", "raising", "closure"])
 def test_no_memory_block_leaks(name):
     """Leaked frames, code, nodes... show up as a steady growth of blocks."""
     workload = _workloads()[name]
@@ -226,7 +242,7 @@ def test_no_memory_block_leaks(name):
 @pytest.mark.skipif(
     not hasattr(sys, "gettotalrefcount"), reason="requires a debug build of Python"
 )
-@pytest.mark.parametrize("name", ["hit", "miss", "raising"])
+@pytest.mark.parametrize("name", ["hit", "miss", "raising", "closure"])
 def test_no_reference_leaks(name):
     workload = _workloads()[name]
     for _ in range(3):
