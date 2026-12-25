@@ -47,14 +47,20 @@ cdef extern from *:
        them for the common case and reports -1 (frame left untouched) when it
        cannot, in which case the caller must evaluate the frame instead. */
     static int skean_frame_discard(PyThreadState *tstate, void *frame) {
-    #if PY_MINOR_VERSION >= 14
-        return -1;  /* localsplus and f_funcobj are stack references */
-    #else
         _PyInterpreterFrame *f = frame;
         PyObject **base = (PyObject **)f;
         /* Popping the first frame of a stack chunk must free the chunk. */
         if (f->frame_obj != NULL || base == &tstate->datastack_chunk->data[0])
             return -1;
+    #if PY_MINOR_VERSION >= 14
+        while (f->stackpointer > f->localsplus) {
+            f->stackpointer--;
+            PyStackRef_XCLOSE(*f->stackpointer);
+        }
+        Py_CLEAR(f->f_locals);
+        PyStackRef_CLEAR(f->f_funcobj);
+        PyStackRef_CLEAR(f->f_executable);
+    #else
         for (int i = 0; i < f->stacktop; i++)
             Py_XDECREF(f->localsplus[i]);
         Py_XDECREF(f->f_locals);
@@ -64,9 +70,9 @@ cdef extern from *:
     #else
         Py_DECREF(f->f_code);
     #endif
+    #endif
         tstate->datastack_top = base;
         return 0;
-    #endif
     }
     """
     PyObject *skean_frame_local(void *frame, Py_ssize_t index)
