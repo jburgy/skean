@@ -6,3 +6,4 @@ py.extension_module(
     dependencies : py.dependency(),
     install : true,
 )
+py.install_sources('skean.pyi')
