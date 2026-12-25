@@ -1,19 +1,18 @@
 #cython: language_level=3
 
 from functools import _CacheInfo, _lru_cache_wrapper
-from threading import local
+from threading import Lock, local
 
 import cython
 from cpython.function cimport PyFunction_GetCode
 from cpython.object cimport PyObject_CallObject
 from cpython.pystate cimport PyInterpreterState, PyThreadState
-from cpython.pythread cimport PyThread_tss_alloc, PyThread_tss_create, PyThread_tss_get, PyThread_tss_is_created, PyThread_tss_set
 from cpython.exc cimport PyErr_SetObject
 from cpython.ref cimport Py_INCREF, Py_XDECREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
-cdef Py_tss_t *g_extra_slot = NULL
 _local = local()
+_create_lock = Lock()
 
 
 cdef void _release_extra(void *extra) noexcept:
@@ -21,24 +20,11 @@ cdef void _release_extra(void *extra) noexcept:
     Py_XDECREF(<PyObject *>extra)
 
 
-cdef Py_ssize_t _ensure_extra_index() except -1:
-    global g_extra_slot
-    if g_extra_slot is NULL:
-        g_extra_slot = PyThread_tss_alloc()
-    if not PyThread_tss_is_created(g_extra_slot):
-        if PyThread_tss_create(g_extra_slot):
-            return -1
-    cdef Py_ssize_t index = <Py_ssize_t>PyThread_tss_get(g_extra_slot)
-    if index == 0:
-        index = PyUnstable_Eval_RequestCodeExtraIndex(_release_extra)
-        if index < 0:
-            return index
-        if PyThread_tss_set(g_extra_slot, <void *>((index << 1) | 0x01)):
-            return -1
-    else:
-        index >>= 1
-
-    return index
+# Indices are global to the interpreter, so one request at import time (which
+# is serialized by the import lock) suffices.
+cdef Py_ssize_t g_extra_index = PyUnstable_Eval_RequestCodeExtraIndex(_release_extra)
+if g_extra_index < 0:
+    raise SystemError("unable to request a code extra index")
 
 
 @cython.final
@@ -75,20 +61,24 @@ cdef object _code_wrapper(PyObject *code, bint create):
     evaluation has been replaced by a custom function which calls this function
     with `create` set to `False`.
     """
-    cdef Py_ssize_t index = _ensure_extra_index()
     cdef PyObject *extra
-
-    PyUnstable_Code_GetExtra(code, index, <void **>&extra)
+    PyUnstable_Code_GetExtra(code, g_extra_index, <void **>&extra)
     if extra is not NULL:
         return <object>extra
+    if not create:
+        return None
 
-    cdef object wrapper = None
-    if create:
+    # Serialize creation so that an existing wrapper is never replaced (and
+    # freed) while another thread may be borrowing it.
+    cdef object wrapper
+    with _create_lock:
+        PyUnstable_Code_GetExtra(code, g_extra_index, <void **>&extra)
+        if extra is not NULL:
+            return <object>extra
         wrapper = _lru_cache_wrapper(Node, 128, True, _CacheInfo)
-        PyUnstable_Code_SetExtra(code, index, <PyObject *>wrapper)
+        PyUnstable_Code_SetExtra(code, g_extra_index, <PyObject *>wrapper)
         Py_INCREF(wrapper)  # the extra slot owns a reference, released by _release_extra
-
-    return wrapper
+        return wrapper
 
 
 cdef list _active_nodes():
@@ -126,7 +116,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
 
         args = _frame_args(code_obj, _frame)
-        node = PyObject_CallObject(wrapper, args)  # TODO: _PyObject_Call(tstate, ...)
+        node = PyObject_CallObject(wrapper, args)
         active = _active_nodes()
         if active:
             node.callers.add(active[-1])
@@ -138,7 +128,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         # a miss, or a hit whose frame cannot be discarded safely
         active.append(node)
         value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
-        active.pop()
+        del active[-1]  # not .pop(): the evaluation may have left an exception set
         if value is not NULL:
             node.valid = True
             node.value = <object>value
