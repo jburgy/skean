@@ -4,7 +4,7 @@
 from functools import _CacheInfo, _lru_cache_wrapper
 import sys
 import sysconfig
-from threading import Lock, RLock, local
+from threading import RLock, local
 
 import cython
 from cpython.function cimport PyFunction_GetCode
@@ -18,14 +18,19 @@ if sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14):
     # PyUnstable_Code_GetExtra/SetExtra are only thread-safe from 3.14
     raise ImportError("skean requires Python 3.14+ on free-threaded builds")
 
-_local = local()
-_create_lock = Lock()
-# Serializes cache lookups: functools' lru_cache may hand two threads racing on
-# the same key different nodes.  Reentrant because hashing arguments can call
-# sheathed functions.
-_lookup_lock = RLock()
-_tracing_lock = Lock()
-cdef Py_ssize_t g_tracing = 0
+class _ThreadState(local):
+    depth = 0  # tracing blocks entered by this thread
+
+    def __init__(self):
+        self.nodes = []  # sheathed calls being evaluated by this thread, innermost last
+
+
+_local = _ThreadState()
+# Serializes cache lookups (functools' lru_cache may hand two threads racing on
+# the same key different nodes), wrapper creation and the tracing hook count.
+# Reentrant because hashing arguments can call sheathed functions.
+_lock = RLock()
+cdef Py_ssize_t g_tracing = 0  # tracing blocks entered by all threads
 cdef object _MISS = object()
 
 
@@ -63,13 +68,10 @@ cdef class Node:
         for caller in callers:
             caller.invalidate()
 
-    cdef object _cached(self, Py_ssize_t *version):
+    cdef tuple _cached(self):
         """The cached value or _MISS, along with the version it belongs to"""
-        cdef object result
         with cython.critical_section(self):
-            version[0] = self.version
-            result = self.value if self.valid else _MISS
-        return result
+            return (self.value if self.valid else _MISS, self.version)
 
     cdef void _store(self, object value, Py_ssize_t version):
         """Cache `value` unless the node was invalidated since `version`"""
@@ -80,7 +82,7 @@ cdef class Node:
 
 
 cdef object _lookup(object wrapper, tuple args):
-    with _lookup_lock:
+    with _lock:
         return PyObject_CallObject(wrapper, args)
 
 
@@ -111,7 +113,7 @@ cdef object _code_wrapper(PyObject *code, bint create):
     # Serialize creation so that an existing wrapper is never replaced (and
     # freed) while another thread may be borrowing it.
     cdef object wrapper
-    with _create_lock:
+    with _lock:
         PyUnstable_Code_GetExtra(code, g_extra_index, <void **>&extra)
         if extra is not NULL:
             return <object>extra
@@ -119,15 +121,6 @@ cdef object _code_wrapper(PyObject *code, bint create):
         PyUnstable_Code_SetExtra(code, g_extra_index, <PyObject *>wrapper)
         Py_INCREF(wrapper)  # the extra slot owns a reference, released by _release_extra
         return wrapper
-
-
-cdef list _active_nodes():
-    """Nodes of the sheathed calls being evaluated on this thread, innermost last"""
-    try:
-        return _local.nodes
-    except AttributeError:
-        _local.nodes = []
-        return _local.nodes
 
 
 cdef tuple _frame_args(PyObject *code, _PyInterpreterFrame *_frame):
@@ -147,24 +140,21 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
     cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)  # new reference
     cdef PyObject *value
     cdef list active
-    cdef object wrapper, cached
+    cdef object wrapper, cached, version
     cdef tuple args
     cdef Node node
-    cdef Py_ssize_t version
     try:
         # the hook is interpreter-wide, so only threads inside a tracing block use the cache
-        if not _local.__dict__.get("depth"):
-            return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
-        wrapper = _code_wrapper(code_obj, 0)
+        wrapper = _code_wrapper(code_obj, 0) if _local.depth else None
         if wrapper is None:
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
 
         args = _frame_args(code_obj, _frame)
         node = _lookup(wrapper, args)
-        active = _active_nodes()
+        active = _local.nodes
         if active:
             node.callers.add(active[-1])
-        cached = node._cached(&version)
+        cached, version = node._cached()
         if cached is not _MISS and skean_frame_discard(tstate, _frame) == 0:
             value = <PyObject *>cached
             Py_INCREF(cached)  # callers own the result of a frame evaluation
@@ -178,6 +168,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
             node._store(<object>value, version)
         return value
     except BaseException as e:
+        # if the discard fails the frame leaks, but there is nothing better to do
         skean_frame_discard(tstate, _frame)
         PyErr_SetObject(type(e), e)
         return NULL
@@ -216,8 +207,8 @@ cdef class tracing:
 
     def __enter__(self):
         global g_tracing
-        _local.depth = _local.__dict__.get("depth", 0) + 1
-        with _tracing_lock:
+        with _lock:
+            _local.depth += 1
             g_tracing += 1
             if g_tracing == 1:
                 _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameCache)
@@ -225,8 +216,8 @@ cdef class tracing:
 
     def __exit__(self, type, value, traceback):
         global g_tracing
-        _local.depth -= 1
-        with _tracing_lock:
+        with _lock:
+            _local.depth -= 1
             g_tracing -= 1
             if g_tracing == 0:
                 _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameDefault)
