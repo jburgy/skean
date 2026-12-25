@@ -1,7 +1,10 @@
 #cython: language_level=3
+#cython: freethreading_compatible=True
 
 from functools import _CacheInfo, _lru_cache_wrapper
-from threading import Lock, local
+import sys
+import sysconfig
+from threading import Lock, RLock, local
 
 import cython
 from cpython.function cimport PyFunction_GetCode
@@ -11,8 +14,19 @@ from cpython.exc cimport PyErr_SetObject
 from cpython.ref cimport Py_INCREF, Py_XDECREF
 from cpython.tuple cimport PyTuple_New, PyTuple_SET_ITEM
 
+if sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14):
+    # PyUnstable_Code_GetExtra/SetExtra are only thread-safe from 3.14
+    raise ImportError("skean requires Python 3.14+ on free-threaded builds")
+
 _local = local()
 _create_lock = Lock()
+# Serializes cache lookups: functools' lru_cache may hand two threads racing on
+# the same key different nodes.  Reentrant because hashing arguments can call
+# sheathed functions.
+_lookup_lock = RLock()
+_tracing_lock = Lock()
+cdef Py_ssize_t g_tracing = 0
+cdef object _MISS = object()
 
 
 cdef void _release_extra(void *extra) noexcept:
@@ -32,16 +46,42 @@ cdef class Node:
     cdef public object value
     cdef public bint valid
     cdef public set callers
+    cdef Py_ssize_t version  # bumped by invalidate() so stale evaluations are dropped
 
     def __cinit__(self, *args):  # args: the cache calls Node(*call_args) on a miss
         self.value = None
         self.valid = False
         self.callers = set()
+        self.version = 0
 
     cpdef void invalidate(self):
-        self.valid = False
-        for caller in self.callers:
+        cdef list callers
+        with cython.critical_section(self):
+            self.valid = False
+            self.version += 1
+            callers = list(self.callers)
+        for caller in callers:
             caller.invalidate()
+
+    cdef object _cached(self, Py_ssize_t *version):
+        """The cached value or _MISS, along with the version it belongs to"""
+        cdef object result
+        with cython.critical_section(self):
+            version[0] = self.version
+            result = self.value if self.valid else _MISS
+        return result
+
+    cdef void _store(self, object value, Py_ssize_t version):
+        """Cache `value` unless the node was invalidated since `version`"""
+        with cython.critical_section(self):
+            if self.version == version:
+                self.value = value
+                self.valid = True
+
+
+cdef object _lookup(object wrapper, tuple args):
+    with _lookup_lock:
+        return PyObject_CallObject(wrapper, args)
 
 
 cdef object _code_wrapper(PyObject *code, bint create):
@@ -107,22 +147,24 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
     cdef PyObject *code_obj = PyUnstable_InterpreterFrame_GetCode(_frame)  # new reference
     cdef PyObject *value
     cdef list active
-    cdef object wrapper
+    cdef object wrapper, cached
     cdef tuple args
     cdef Node node
+    cdef Py_ssize_t version
     try:
         wrapper = _code_wrapper(code_obj, 0)
         if wrapper is None:
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
 
         args = _frame_args(code_obj, _frame)
-        node = PyObject_CallObject(wrapper, args)
+        node = _lookup(wrapper, args)
         active = _active_nodes()
         if active:
             node.callers.add(active[-1])
-        if node.valid and skean_frame_discard(tstate, _frame) == 0:
-            value = <PyObject *>node.value
-            Py_INCREF(node.value)  # callers own the result of a frame evaluation
+        cached = node._cached(&version)
+        if cached is not _MISS and skean_frame_discard(tstate, _frame) == 0:
+            value = <PyObject *>cached
+            Py_INCREF(cached)  # callers own the result of a frame evaluation
             return value
 
         # a miss, or a hit whose frame cannot be discarded safely
@@ -130,8 +172,7 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
         value = _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
         del active[-1]  # not .pop(): the evaluation may have left an exception set
         if value is not NULL:
-            node.valid = True
-            node.value = <object>value
+            node._store(<object>value, version)
         return value
     except BaseException as e:
         skean_frame_discard(tstate, _frame)
@@ -154,19 +195,32 @@ cdef class sheath:
         return self.func(*args)
 
     def __getitem__(self, args):
-        return PyObject_CallObject(self.wrapper, args if isinstance(args, tuple) else (args,))
+        return _lookup(self.wrapper, args if isinstance(args, tuple) else (args,))
 
 
 @cython.final
 cdef class tracing:
+    """Evaluate sheathed functions through the cache while any block is active
+
+    The evaluation hook is interpreter-wide: it applies to every thread, and it
+    stays installed until the outermost block (in any thread) exits.
+    """
     cdef PyInterpreterState *interp
 
     def __init__(self):
         self.interp = PyInterpreterState_Get()
 
     def __enter__(self):
-        _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameCache)
+        global g_tracing
+        with _tracing_lock:
+            g_tracing += 1
+            if g_tracing == 1:
+                _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameCache)
         return self
 
     def __exit__(self, type, value, traceback):
-        _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameDefault)
+        global g_tracing
+        with _tracing_lock:
+            g_tracing -= 1
+            if g_tracing == 0:
+                _PyInterpreterState_SetEvalFrameFunc(self.interp, _PyEval_EvalFrameDefault)
