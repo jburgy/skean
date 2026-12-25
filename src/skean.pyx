@@ -47,7 +47,7 @@ cdef class Node:
     cdef public bint valid
     cdef public set callers
 
-    def __cinit__(self):
+    def __cinit__(self, *args):  # args: the cache calls Node(*call_args) on a miss
         self.value = None
         self.valid = False
         self.callers = set()
@@ -56,10 +56,6 @@ cdef class Node:
         self.valid = False
         for caller in self.callers:
             caller.invalidate()
-
-
-def _trampoline(*args):
-    return Node()
 
 
 cdef object _code_wrapper(PyObject *code, bint create):
@@ -88,7 +84,7 @@ cdef object _code_wrapper(PyObject *code, bint create):
 
     cdef object wrapper = None
     if create:
-        wrapper = _lru_cache_wrapper(_trampoline, 128, True, _CacheInfo)
+        wrapper = _lru_cache_wrapper(Node, 128, True, _CacheInfo)
         PyUnstable_Code_SetExtra(code, index, <PyObject *>wrapper)
         Py_INCREF(wrapper)  # the extra slot owns a reference, released by _release_extra
 
