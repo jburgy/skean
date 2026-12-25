@@ -258,6 +258,35 @@ def test_cache_is_shared_across_threads():
     assert cached[7].valid and cached[7].value == 49
 
 
+def test_threads_outside_tracing_bypass_the_cache():
+    calls = []
+
+    @sheath
+    def record(x: int) -> int:
+        calls.append(x)
+        return x
+
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with tracing():
+            entered.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    entered.wait()
+    try:
+        record(1)
+        record(1)
+    finally:
+        release.set()
+        holder.join()
+
+    assert calls == [1, 1]
+    assert not cast(sheath, record)[1].valid
+
+
 def test_nested_tracing_blocks():
     @sheath
     def double(x: int) -> int:

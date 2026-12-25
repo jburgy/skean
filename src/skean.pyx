@@ -152,6 +152,9 @@ cdef PyObject *_PyEval_EvalFrameCache(PyThreadState *tstate, _PyInterpreterFrame
     cdef Node node
     cdef Py_ssize_t version
     try:
+        # the hook is interpreter-wide, so only threads inside a tracing block use the cache
+        if not _local.__dict__.get("depth"):
+            return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
         wrapper = _code_wrapper(code_obj, 0)
         if wrapper is None:
             return _PyEval_EvalFrameDefault(tstate, _frame, throwflag)
@@ -202,8 +205,9 @@ cdef class sheath:
 cdef class tracing:
     """Evaluate sheathed functions through the cache while any block is active
 
-    The evaluation hook is interpreter-wide: it applies to every thread, and it
-    stays installed until the outermost block (in any thread) exits.
+    The evaluation hook is interpreter-wide and stays installed until the
+    outermost block (in any thread) exits, but only threads which entered a
+    block themselves evaluate through the cache.
     """
     cdef PyInterpreterState *interp
 
@@ -212,6 +216,7 @@ cdef class tracing:
 
     def __enter__(self):
         global g_tracing
+        _local.depth = _local.__dict__.get("depth", 0) + 1
         with _tracing_lock:
             g_tracing += 1
             if g_tracing == 1:
@@ -220,6 +225,7 @@ cdef class tracing:
 
     def __exit__(self, type, value, traceback):
         global g_tracing
+        _local.depth -= 1
         with _tracing_lock:
             g_tracing -= 1
             if g_tracing == 0:
