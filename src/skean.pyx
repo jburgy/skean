@@ -27,9 +27,10 @@ class _ThreadState(local):
 
 
 _local = _ThreadState()
-# Serializes cache lookups (functools' lru_cache may hand two threads racing on
-# the same key different nodes), wrapper creation and the tracing hook count.
-# Reentrant because hashing arguments can call sheathed functions.
+# Serializes the first lookup of a node (functools' lru_cache may hand two
+# threads racing on the same key different nodes), wrapper creation and the
+# tracing hook count.  Reentrant because hashing arguments can call sheathed
+# functions.
 _lock = RLock()
 cdef Py_ssize_t g_tracing = 0  # tracing blocks entered by all threads
 # the evaluator which was installed before ours (another tool's hook, or the default)
@@ -55,12 +56,14 @@ cdef class Node:
     cdef public bint valid
     cdef public set callers
     cdef Py_ssize_t version  # bumped by invalidate() so stale evaluations are dropped
+    cdef bint canonical  # set once _lookup has confirmed that the cache holds this node
 
     def __cinit__(self, *args):  # args: the cache calls Node(*call_args) on a miss
         self.value = None
         self.valid = False
         self.callers = set()
         self.version = 0
+        self.canonical = False
 
     cpdef void invalidate(self):
         cdef list callers
@@ -84,9 +87,17 @@ cdef class Node:
                 self.valid = True
 
 
-cdef object _lookup(object wrapper, tuple args):
+cdef Node _lookup(object wrapper, tuple args):
+    cdef Node node = PyObject_CallObject(wrapper, args)
+    if node.canonical:
+        return node
+    # Threads racing on a missing key each get the node they created, and the
+    # cache keeps only one of them.  Asking again under the lock returns the
+    # one it kept, so a hit never needs the lock.
     with _lock:
-        return PyObject_CallObject(wrapper, args)
+        node = PyObject_CallObject(wrapper, args)
+        node.canonical = True
+    return node
 
 
 cdef object _code_wrapper(PyObject *code, bint create):
