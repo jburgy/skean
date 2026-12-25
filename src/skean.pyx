@@ -131,8 +131,19 @@ cdef tuple _key(tuple args, object func):
     closure = func.__closure__
     if closure is None:
         return args
-    # an empty cell (variable not bound yet) has no cell_contents
-    return args + tuple([getattr(cell, "cell_contents", _MISS) for cell in closure])
+
+    cdef Py_ssize_t n = len(args)
+    cdef tuple key = PyTuple_New(n + len(closure))
+    for i in range(n):
+        item = args[i]
+        Py_INCREF(item)  # PyTuple_SET_ITEM steals a reference
+        PyTuple_SET_ITEM(key, i, item)
+    for i, cell in enumerate(closure, n):
+        # an empty cell (variable not bound yet) has no cell_contents
+        item = getattr(cell, "cell_contents", _MISS)
+        Py_INCREF(item)
+        PyTuple_SET_ITEM(key, i, item)
+    return key
 
 
 cdef tuple _frame_args(object func, _PyInterpreterFrame *_frame):
